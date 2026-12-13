@@ -111,22 +111,22 @@ describe("diffBodyLines", () => {
   });
 
   it("labels files the restore would create and delete", () => {
+    // Real `git diff --cached -R` output: the labels are swapped and the absent side is /dev/null.
     const patch = [
-      "diff --git a/old.ts b/old.ts",
+      "diff --git b/old.ts a/old.ts",
       "deleted file mode 100644",
       "index 1111111..0000000",
-      "--- a/old.ts",
+      "--- b/old.ts",
       "+++ /dev/null",
       "@@ -1 +0,0 @@",
       "-gone",
-      "diff --git a/fresh.ts b/fresh.ts",
+      "diff --git b/fresh.ts a/fresh.ts",
       "new file mode 100644",
       "index 0000000..1111111",
       "--- /dev/null",
-      "+++ b/fresh.ts",
+      "+++ a/fresh.ts",
       "@@ -0,0 +1 @@",
       "+added",
-      "",
     ].join("\n");
     const body = diffBodyLines(
       request({
@@ -142,6 +142,25 @@ describe("diffBodyLines", () => {
     );
     assert.equal(body[0], "  delete old.ts    +0  -1");
     assert.equal(body[1], "  create fresh.ts  +1  -0");
+  });
+
+  it("does not read a removed line as a file header", () => {
+    const patch = [
+      "diff --git b/a.ts a/a.ts",
+      "index 1111111..2222222 100644",
+      "--- b/a.ts",
+      "+++ a/a.ts",
+      "@@ -1,2 +1 @@",
+      "--- leading dashes are content",
+      "",
+    ].join("\n");
+    const body = diffBodyLines(
+      request({
+        diff: diff({ files: [{ path: "a.ts", additions: 0, deletions: 1, binary: false }], patch }),
+      }),
+      plainTheme,
+    );
+    assert.equal(body[0], "  modify a.ts  +0  -1");
   });
 
   it("marks binary files without line counts", () => {

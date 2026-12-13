@@ -306,21 +306,48 @@ function statusColor(status: string): string {
   return "accent";
 }
 
-/** Reverse diffs report a file that does not exist in the target snapshot as deleted. */
+/**
+ * Reverse diffs report a file that does not exist in the target snapshot as deleted.
+ *
+ * The `new file mode`/`deleted file mode` line carries the status and the path comes from
+ * whichever of the `---`/`+++` lines is not `/dev/null`, so the mapping does not depend on the
+ * a/ and b/ labels: `git diff -R` swaps them, which is exactly the diff this overlay shows.
+ */
 function fileStatuses(patch: string): Map<string, "create" | "delete"> {
   const statuses = new Map<string, "create" | "delete">();
-  let pending: "create" | "delete" | undefined;
+  let status: "create" | "delete" | undefined;
+  let path: string | undefined;
+  let inHunk = false;
+  const flush = () => {
+    if (status && path) statuses.set(path, status);
+    status = undefined;
+    path = undefined;
+  };
   for (const line of patch.split("\n")) {
-    if (line.startsWith("diff --git ")) pending = undefined;
-    else if (line.startsWith("new file mode ")) pending = "create";
-    else if (line.startsWith("deleted file mode ")) pending = "delete";
-    else if (pending && (line.startsWith("+++ b/") || line.startsWith("--- a/"))) {
-      const path = unquoteDiffPath(line.slice(6));
-      if (path) statuses.set(path, pending);
-      pending = undefined;
+    if (line.startsWith("diff --git ")) {
+      flush();
+      inHunk = false;
+      continue;
+    }
+    // A removed line that reads `-- x` renders as `--- x`; inside a hunk it is content, not a header.
+    if (line.startsWith("@@")) {
+      inHunk = true;
+      continue;
+    }
+    if (inHunk) continue;
+    if (line.startsWith("new file mode ")) status = "create";
+    else if (line.startsWith("deleted file mode ")) status = "delete";
+    else if (!path && (line.startsWith("--- ") || line.startsWith("+++ "))) {
+      const candidate = unquoteDiffPath(line.slice(4));
+      if (candidate && candidate !== "/dev/null") path = stripDiffPrefix(candidate);
     }
   }
+  flush();
   return statuses;
+}
+
+function stripDiffPrefix(file: string): string {
+  return file.startsWith("a/") || file.startsWith("b/") ? file.slice(2) : file;
 }
 
 function unquoteDiffPath(value: string): string {

@@ -145,6 +145,21 @@ describe("diffAgainstSnapshot in a non-git workspace", () => {
     assert.match(diff.patch, /^deleted file mode 100644$/m);
   });
 
+  it("reports a file deleted after the snapshot as one the restore recreates", async () => {
+    const root = await tempDir("pi-undo-redo-fs-");
+    const storageDir = join(await tempDir("pi-undo-redo-store-"), "store");
+    const shadow = new ShadowGit(root, "session-fs", settings(storageDir));
+    await writeFile(join(root, "gone.txt"), "keep\nme\n");
+    const before = await shadow.track(["gone.txt"]);
+
+    await rm(join(root, "gone.txt"));
+    const diff = await shadow.diffAgainstSnapshot(before, ["gone.txt"]);
+
+    assert.deepEqual(diff.files, [{ path: "gone.txt", additions: 2, deletions: 0, binary: false }]);
+    assert.match(diff.patch, /^new file mode 100644$/m);
+    assert.match(diff.patch, /^\+keep$/m);
+  });
+
   it("returns nothing when no explicit paths are known", async () => {
     const root = await tempDir("pi-undo-redo-fs-");
     const storageDir = join(await tempDir("pi-undo-redo-store-"), "store");
