@@ -43,7 +43,7 @@ Defaults:
 - `largeFileLimitBytes`: `2097152` (2 MiB). In non-git mode a path above this limit is excluded from the turn's checkpoint with a warning instead of being silently advertised as undo-restorable.
 - `gitTimeoutMs`: `30000`
 - `enabled`: `true`
-- `diffConfirm`: `true`. Set to `false` to make `/undo` and `/redo` restore immediately with no preview.
+- `diffConfirm`: `true`. Disables the interactive confirm UI popup before reverting
 - `diffConfirmContextLines`: `3` (clamped to 0-64) - context lines around each hunk in the preview patch.
 - `diffConfirmMaxLines`: `1200` - above this many changed lines the patch is omitted and the dialog degrades to the file list plus a plain confirm.
 
@@ -55,14 +55,13 @@ Defaults:
 - Body: a `create`/`delete`/`modify`/`binary` row per file with line counts, then the unified patch.
 - Footer: `enter`/`y` applies, `esc`/`n`/`q`/`ctrl+c` cancels, arrows or `j`/`k` scroll one line, `space`/`b` page, `g`/`G` jump to the ends. The scroll range is rendered in the bottom border.
 
-Behavior worth knowing:
+Notes:
 
-- The prompt runs after the dirty guard and before the first write, so a cancelled restore never leaves a half-applied state and a cancelled `/redo` pushes the redo entry back onto the stack.
-- An empty diff (the workspace already matches the target snapshot) skips the prompt entirely.
+- An empty diff (the workspace already matches the target snapshot) skips it
 - In non-git mode the preview is scoped to the checkpoint's explicit paths, which is exactly what a restore would touch. Paths outside that scope are neither previewed nor restored.
 - Above `diffConfirmMaxLines` changed lines the patch is dropped and the overlay degrades to a plain confirm listing the affected files. Binary files keep their row in the preview with a `binary` status and no line counts.
-- If the diff cannot be built, or the host has no interactive UI, the restore continues with a one-line warning instead of blocking.
-- `/tree` navigation does not prompt: it is already an explicit navigation, and it is how you move between snapshots in the first place.
+- If the diff cannot be built, or the host has no interactive UI, the restore continues with a one-line warning instead
+- `/tree` navigation does not prompt
 
 ## Hybrid behavior
 
