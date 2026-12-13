@@ -43,7 +43,7 @@ Defaults:
 - `largeFileLimitBytes`: `2097152` (2 MiB). In non-git mode a path above this limit is excluded from the turn's checkpoint with a warning instead of being silently advertised as undo-restorable.
 - `gitTimeoutMs`: `30000`
 - `enabled`: `true`
-- `diffConfirm`: `true`. Disables the interactive confirm UI popup before reverting
+- `diffConfirm`: `true`. Setting to false disables the interactive confirm UI popup before reverting
 - `diffConfirmContextLines`: `3` (clamped to 0-64) - context lines around each hunk in the preview patch.
 - `diffConfirmMaxLines`: `1200` - above this many changed lines the patch is omitted and the dialog degrades to the file list plus a plain confirm.
 
