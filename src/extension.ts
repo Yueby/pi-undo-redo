@@ -4,6 +4,7 @@ import { lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { confirmRestore, type DiffConfirmUi, type DiffLimits, type SnapshotDiff } from "./diff-confirm.ts";
 type ExtensionAPI = {
   on(event: string, handler: (...args: any[]) => unknown): unknown;
   registerCommand(name: string, definition: { description?: string; handler: (args: unknown, ctx: ExtensionCommandContext) => unknown }): unknown;
@@ -12,6 +13,7 @@ type ExtensionAPI = {
 
 type ExtensionCommandContext = {
   cwd: string;
+  hasUI: boolean;
   waitForIdle(): Promise<void>;
   navigateTree(targetId: string, options?: { summarize?: boolean; label?: string }): Promise<{ cancelled: boolean }>;
   sessionManager: {
@@ -21,8 +23,7 @@ type ExtensionCommandContext = {
     getBranch(leafId?: string | null): SessionEntry[];
     getLeafId(): string | null;
   };
-  ui: {
-    notify(message: string, level?: "warning" | "info" | "error"): void;
+  ui: DiffConfirmUi & {
     setEditorText(text: string): void;
   };
 };
@@ -41,12 +42,17 @@ const EXT = "pi-undo-redo";
 const REDO_EXT = "pi-undo-redo-redo";
 const DEFAULT_LARGE_FILE_LIMIT = 2 * 1024 * 1024;
 const DEFAULT_GIT_TIMEOUT = 30_000;
+const DEFAULT_DIFF_CONTEXT_LINES = 3;
+const DEFAULT_DIFF_MAX_LINES = 1200;
 
-type Settings = {
+export type Settings = {
   enabled: boolean;
   storageDir: string;
   largeFileLimitBytes: number;
   gitTimeoutMs: number;
+  diffConfirm: boolean;
+  diffConfirmContextLines: number;
+  diffConfirmMaxLines: number;
 };
 
 type Checkpoint = {
@@ -102,12 +108,13 @@ export default function undoRedo(pi: ExtensionAPI) {
   let active: ActiveCheckpoint | undefined;
   let pendingBeforeSnapshot: PendingBeforeSnapshot | undefined;
   let snapshotter: ShadowGit | undefined;
+  let settings: Settings | undefined;
   let suppressTreeRestore = 0;
   let warnedCaptureSkip = false;
   const skippedPaths = new Set<string>();
 
   pi.on("session_start", async (_event, ctx) => {
-    const settings = await loadSettings(ctx.cwd);
+    settings = await loadSettings(ctx.cwd);
     snapshotter = new ShadowGit(ctx.cwd, ctx.sessionManager.getSessionId(), settings);
     checkpoints.clear();
     redoStack.length = 0;
@@ -336,6 +343,17 @@ export default function undoRedo(pi: ExtensionAPI) {
           ctx.ui.notify(formatDirtyGuardMessage("/undo", risky), "warning");
           return;
         }
+        if (
+          !(await confirmRestoreFiles(ctx, snap, {
+            action: "Undo",
+            direction: "before",
+            prompt: checkpoint.prompt,
+            snapshot: checkpoint.beforeSnapshot,
+            files: checkpoint.files,
+          }))
+        ) {
+          return;
+        }
         await snap.revertFiles(checkpoint.beforeSnapshot, checkpoint.files);
         restoredCheckpoint = true;
       }
@@ -408,6 +426,19 @@ export default function undoRedo(pi: ExtensionAPI) {
           ctx.ui.notify(formatDirtyGuardMessage("/redo", risky), "warning");
           return;
         }
+        if (
+          !(await confirmRestoreFiles(ctx, snap, {
+            action: "Redo",
+            direction: "after",
+            prompt: item.prompt,
+            snapshot: item.checkpoint.afterSnapshot,
+            files: item.checkpoint.files,
+          }))
+        ) {
+          redoStack.push(item);
+          pi.appendEntry(REDO_EXT, redoStack);
+          return;
+        }
         await snap.revertFiles(item.checkpoint.afterSnapshot, item.checkpoint.files);
       } else if (item.snapshot) {
         const pathLimit = (await snap.isGitMode()) ? undefined : item.snapshotFiles;
@@ -417,6 +448,19 @@ export default function undoRedo(pi: ExtensionAPI) {
         if (risky.length > 0) {
           redoStack.push(item);
           ctx.ui.notify(formatDirtyGuardMessage("/redo", risky), "warning");
+          return;
+        }
+        if (
+          !(await confirmRestoreFiles(ctx, snap, {
+            action: "Redo",
+            direction: "after",
+            prompt: item.prompt,
+            snapshot: item.snapshot,
+            files: [...affected],
+          }))
+        ) {
+          redoStack.push(item);
+          pi.appendEntry(REDO_EXT, redoStack);
           return;
         }
         await snap.restoreSnapshot(item.snapshot, pathLimit);
@@ -643,8 +687,47 @@ export default function undoRedo(pi: ExtensionAPI) {
   }
 
   async function getSnapshotter(cwd: string, sessionId: string) {
-    if (!snapshotter) snapshotter = new ShadowGit(cwd, sessionId, await loadSettings(cwd));
+    if (!snapshotter) snapshotter = new ShadowGit(cwd, sessionId, await getSettings(cwd));
     return snapshotter;
+  }
+
+  async function getSettings(cwd: string) {
+    if (!settings) settings = await loadSettings(cwd);
+    return settings;
+  }
+
+  /**
+   * Show the reverse diff a restore would write and ask before touching the workspace. Declining
+   * leaves the command untouched, so every caller runs this after its dirty guard and before its
+   * first write.
+   */
+  async function confirmRestoreFiles(
+    ctx: ExtensionCommandContext,
+    snap: ShadowGit,
+    request: { action: string; direction?: string; prompt?: string; snapshot: string; files?: string[] },
+  ) {
+    const current = await getSettings(ctx.cwd);
+    if (!current.diffConfirm) return true;
+    try {
+      const diff = await snap.diffAgainstSnapshot(request.snapshot, request.files, {
+        contextLines: current.diffConfirmContextLines,
+        maxLines: current.diffConfirmMaxLines,
+      });
+      // An empty file list means the restore would write nothing (already at the target state).
+      if (diff.files.length === 0) return true;
+      const accepted = await confirmRestore(ctx, {
+        action: request.action,
+        direction: request.direction,
+        scope: (await snap.isGitMode()) ? undefined : "explicit files",
+        prompt: request.prompt,
+        diff,
+      });
+      if (!accepted) ctx.ui.notify(`${request.action} cancelled`, "info");
+      return accepted;
+    } catch (error) {
+      ctx.ui.notify(`Pi undo/redo could not build the diff preview (${message(error)}); continuing without it`, "warning");
+      return true;
+    }
   }
 
   async function captureExplicitToolPath(
@@ -743,6 +826,10 @@ export class ShadowGit {
 
   async changedFilesForSnapshot(snapshot: string, files?: string[]): Promise<Set<string>> {
     return this.mutex.run(() => this.changedFilesForSnapshotImpl(snapshot, files));
+  }
+
+  async diffAgainstSnapshot(snapshot: string, files?: string[], limits: DiffLimits = {}): Promise<SnapshotDiff> {
+    return this.mutex.run(() => this.diffAgainstSnapshotImpl(snapshot, files, limits));
   }
 
   async dirtyFiles(files?: string[]): Promise<string[]> {
@@ -858,6 +945,45 @@ export class ShadowGit {
         .filter(isString)
         .filter((file) => !trackedByShadow.has(file)),
     ]);
+  }
+
+  /**
+   * Reverse diff of the workspace against a snapshot: "-" lines are what exists now, "+" lines are
+   * what restoreSnapshot/revertFiles would write for those paths.
+   *
+   * Staging first is what makes a path the shadow index has never seen (a file created after the
+   * snapshot) show up at all. That also erases it from dirtyFiles(), so callers must run their dirty
+   * guard before this. Both restore paths re-track afterwards, so the refreshed index is scratch state.
+   */
+  private async diffAgainstSnapshotImpl(snapshot: string, files: string[] | undefined, limits: DiffLimits): Promise<SnapshotDiff> {
+    await this.ensure();
+    await this.addChanged(files);
+    const paths = this.pathspecOrDot(files);
+    if (!this.sourceGitDir && paths.length === 0) return emptySnapshotDiff();
+    const scope = ["diff", "--cached", "-R", "--no-renames"];
+    const numstat = await this.git(this.shadowArgs([...scope, "--numstat", snapshot, "--", ...paths]));
+    if (numstat.code !== 0) throw new Error(numstat.stderr || numstat.stdout || "git diff --numstat failed");
+    const entries = parseNumstat(numstat.stdout);
+    const additions = entries.reduce((sum, file) => sum + file.additions, 0);
+    const deletions = entries.reduce((sum, file) => sum + file.deletions, 0);
+    const maxLines = positiveInt(limits.maxLines, DEFAULT_DIFF_MAX_LINES);
+    if (additions + deletions > maxLines) {
+      return { files: entries, patch: "", additions, deletions, skipped: true };
+    }
+    const contextLines = Math.max(0, Math.min(64, positiveInt(limits.contextLines, DEFAULT_DIFF_CONTEXT_LINES)));
+    const patch = await this.git(
+      this.shadowArgs([
+        ...scope,
+        "--no-color",
+        "--no-ext-diff",
+        `--unified=${contextLines}`,
+        snapshot,
+        "--",
+        ...paths,
+      ]),
+    );
+    if (patch.code !== 0) throw new Error(patch.stderr || patch.stdout || "git diff failed");
+    return { files: entries, patch: patch.stdout, additions, deletions, skipped: false };
   }
 
   private async trackImpl(files?: string[]): Promise<string> {
@@ -1280,6 +1406,9 @@ async function loadSettings(cwd: string): Promise<Settings> {
     storageDir: path.resolve(expandHome(typeof raw.storageDir === "string" ? raw.storageDir : path.join(getAgentDir(), "state", EXT))),
     largeFileLimitBytes: positiveInt(raw.largeFileLimitBytes, DEFAULT_LARGE_FILE_LIMIT),
     gitTimeoutMs: positiveInt(raw.gitTimeoutMs, DEFAULT_GIT_TIMEOUT),
+    diffConfirm: raw.diffConfirm !== false,
+    diffConfirmContextLines: positiveInt(raw.diffConfirmContextLines, DEFAULT_DIFF_CONTEXT_LINES),
+    diffConfirmMaxLines: positiveInt(raw.diffConfirmMaxLines, DEFAULT_DIFF_MAX_LINES),
   };
 }
 
@@ -1315,6 +1444,29 @@ function splitNul(value: string) {
 
 function emptySnapshot() {
   return "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+}
+
+function emptySnapshotDiff(): SnapshotDiff {
+  return { files: [], patch: "", additions: 0, deletions: 0, skipped: false };
+}
+
+function parseNumstat(value: string): SnapshotDiff["files"] {
+  const files: SnapshotDiff["files"] = [];
+  for (const line of value.split("\n")) {
+    if (!line) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const file = normalizeRelPath(parts.slice(2).join("\t"));
+    if (!file) continue;
+    const binary = parts[0] === "-" || parts[1] === "-";
+    files.push({
+      path: file,
+      additions: binary ? 0 : Number(parts[0]) || 0,
+      deletions: binary ? 0 : Number(parts[1]) || 0,
+      binary,
+    });
+  }
+  return files;
 }
 
 function normalizeRelPath(file: string): string | undefined {
