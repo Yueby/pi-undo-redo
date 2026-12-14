@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -97,6 +97,19 @@ describe("diffAgainstSnapshot in a git workspace", () => {
     assert.equal(diff.additions + diff.deletions, 0);
   });
 
+  it("leaves the shadow index clean so the dirty guard still sees the workspace", async () => {
+    const { root, shadow } = await gitWorkspace();
+    await writeFile(join(root, "a.txt"), "one\n");
+    const before = await shadow.track();
+    await writeFile(join(root, "a.txt"), "one\ntwo\n");
+
+    const diff = await shadow.diffAgainstSnapshot(before);
+    assert.equal(diff.files.length, 1, "the preview still sees the pending change");
+    assert.deepEqual(await shadow.dirtyFiles(["a.txt"]), ["a.txt"], "the preview must not stage into the persistent index");
+    const leftovers = await readdir(join(shadow.getShadowGitDir()!, "preview")).catch(() => []);
+    assert.deepEqual(leftovers, [], "the scratch index is removed after the preview");
+  });
+
   it("flags binary files without line counts", async () => {
     const { root, shadow } = await gitWorkspace();
     await writeFile(join(root, "a.txt"), "one\n");
@@ -171,5 +184,18 @@ describe("diffAgainstSnapshot in a non-git workspace", () => {
 
     assert.deepEqual(diff.files, []);
     assert.equal(diff.patch, "");
+  });
+
+  it("leaves the shadow index untouched when previewing an explicit path", async () => {
+    const root = await tempDir("pi-undo-redo-fs-");
+    const storageDir = join(await tempDir("pi-undo-redo-store-"), "store");
+    const shadow = new ShadowGit(root, "session-fs", settings(storageDir));
+    await writeFile(join(root, "a.txt"), "one\n");
+    const before = await shadow.track(["a.txt"]);
+    await writeFile(join(root, "fresh.txt"), "new\n");
+
+    const diff = await shadow.diffAgainstSnapshot(before, ["fresh.txt"]);
+    assert.equal(diff.files.length, 1, "the preview still sees the new file");
+    assert.deepEqual(await shadow.dirtyFiles(["fresh.txt"]), ["fresh.txt"], "the preview must not stage into the persistent index");
   });
 });

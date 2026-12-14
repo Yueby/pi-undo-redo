@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -952,38 +952,64 @@ export class ShadowGit {
    * what restoreSnapshot/revertFiles would write for those paths.
    *
    * Staging first is what makes a path the shadow index has never seen (a file created after the
-   * snapshot) show up at all. That also erases it from dirtyFiles(), so callers must run their dirty
-   * guard before this. Both restore paths re-track afterwards, so the refreshed index is scratch state.
+   * snapshot) show up at all. That staging happens in a throwaway copy of the index: writing it to
+   * the persistent shadow index would make the workspace look clean to dirtyFiles(), so a
+   * cancelled prompt would leave the next /undo or /redo with a blind dirty guard.
    */
   private async diffAgainstSnapshotImpl(snapshot: string, files: string[] | undefined, limits: DiffLimits): Promise<SnapshotDiff> {
     await this.ensure();
-    await this.addChanged(files);
     const paths = this.pathspecOrDot(files);
     if (!this.sourceGitDir && paths.length === 0) return emptySnapshotDiff();
-    const scope = ["diff", "--cached", "-R", "--no-renames"];
-    const numstat = await this.git(this.shadowArgs([...scope, "--numstat", snapshot, "--", ...paths]));
-    if (numstat.code !== 0) throw new Error(numstat.stderr || numstat.stdout || "git diff --numstat failed");
-    const entries = parseNumstat(numstat.stdout);
-    const additions = entries.reduce((sum, file) => sum + file.additions, 0);
-    const deletions = entries.reduce((sum, file) => sum + file.deletions, 0);
-    const maxLines = positiveInt(limits.maxLines, DEFAULT_DIFF_MAX_LINES);
-    if (additions + deletions > maxLines) {
-      return { files: entries, patch: "", additions, deletions, skipped: true };
+    const scratch = await this.scratchIndex();
+    try {
+      await this.addChanged(files, { env: scratch.env, preview: true });
+      const scope = ["diff", "--cached", "-R", "--no-renames"];
+      const numstat = await this.git(this.shadowArgs([...scope, "--numstat", snapshot, "--", ...paths]), { env: scratch.env });
+      if (numstat.code !== 0) throw new Error(numstat.stderr || numstat.stdout || "git diff --numstat failed");
+      const entries = parseNumstat(numstat.stdout);
+      const additions = entries.reduce((sum, file) => sum + file.additions, 0);
+      const deletions = entries.reduce((sum, file) => sum + file.deletions, 0);
+      const maxLines = positiveInt(limits.maxLines, DEFAULT_DIFF_MAX_LINES);
+      if (additions + deletions > maxLines) {
+        return { files: entries, patch: "", additions, deletions, skipped: true };
+      }
+      const contextLines = Math.max(0, Math.min(64, positiveInt(limits.contextLines, DEFAULT_DIFF_CONTEXT_LINES)));
+      const patch = await this.git(
+        this.shadowArgs([
+          ...scope,
+          "--no-color",
+          "--no-ext-diff",
+          `--unified=${contextLines}`,
+          snapshot,
+          "--",
+          ...paths,
+        ]),
+        { env: scratch.env },
+      );
+      if (patch.code !== 0) throw new Error(patch.stderr || patch.stdout || "git diff failed");
+      return { files: entries, patch: patch.stdout, additions, deletions, skipped: false };
+    } finally {
+      await scratch.dispose();
     }
-    const contextLines = Math.max(0, Math.min(64, positiveInt(limits.contextLines, DEFAULT_DIFF_CONTEXT_LINES)));
-    const patch = await this.git(
-      this.shadowArgs([
-        ...scope,
-        "--no-color",
-        "--no-ext-diff",
-        `--unified=${contextLines}`,
-        snapshot,
-        "--",
-        ...paths,
-      ]),
-    );
-    if (patch.code !== 0) throw new Error(patch.stderr || patch.stdout || "git diff failed");
-    return { files: entries, patch: patch.stdout, additions, deletions, skipped: false };
+  }
+
+  /**
+   * Copy of the shadow index in a scratch file that git is pointed at through GIT_INDEX_FILE.
+   * Seeded from the current index so the preview diffs against the same baseline a restore uses,
+   * and removed once the preview is done so nothing staged here outlives it.
+   */
+  private async scratchIndex(): Promise<{ env: Record<string, string>; dispose(): Promise<void> }> {
+    const dir = path.join(this.shadow(), "preview");
+    await mkdir(dir, { recursive: true });
+    const indexFile = path.join(dir, `index-${process.pid}-${randomUUID()}`);
+    await copyFile(path.join(this.shadow(), "index"), indexFile).catch(() => undefined);
+    return {
+      env: { GIT_INDEX_FILE: indexFile },
+      dispose: async () => {
+        await rm(indexFile, { force: true });
+        await rm(`${indexFile}.lock`, { force: true });
+      },
+    };
   }
 
   private async trackImpl(files?: string[]): Promise<string> {
@@ -1135,12 +1161,14 @@ export class ShadowGit {
     this.gitdir = path.join(this.settings.storageDir, "worktrees", key, "repo.git");
   }
 
-  private async addChanged(files?: string[]): Promise<void> {
-    await this.syncExclude();
+  private async addChanged(files?: string[], options: { env?: Record<string, string>; preview?: boolean } = {}): Promise<void> {
+    if (!options.preview) await this.syncExclude();
     const paths = this.pathspecOrDot(files);
     if (!this.sourceGitDir && paths.length === 0) return;
 
+    // GIT_INDEX_FILE must never reach a source-repo command: it would point git at the shadow index.
     const trackedArgs = this.sourceGitDir ? this.sourceArgs(["ls-files", "-z", "--", ...paths]) : this.shadowArgs(["ls-files", "-z", "--", ...paths]);
+    const trackedEnv = this.sourceGitDir ? undefined : options.env;
     // One call covers both sides: --modified is index-vs-worktree (what diff-files reported) and
     // --others lists files the shadow index does not know. A git workspace has to prune ignored
     // trees there, or git descends into node_modules and every other ignored directory on each
@@ -1149,8 +1177,8 @@ export class ShadowGit {
     // from the shadow index, so pruning here does not shrink snapshot coverage.
     const changedArgs = ["ls-files", "--modified", "--others", ...(this.sourceGitDir ? ["--exclude-standard"] : [])];
     const [changed, sourceTracked] = await Promise.all([
-      this.git(this.shadowArgs([...changedArgs, "-z", "--", ...paths])),
-      this.git(trackedArgs),
+      this.git(this.shadowArgs([...changedArgs, "-z", "--", ...paths]), { env: options.env }),
+      this.git(trackedArgs, { env: trackedEnv }),
     ]);
     if (changed.code !== 0 || sourceTracked.code !== 0) {
       throw new Error(changed.stderr || changed.stdout || sourceTracked.stderr || "failed to list snapshot files");
@@ -1159,14 +1187,14 @@ export class ShadowGit {
     const sourceTrackedSet = new Set(splitNul(sourceTracked.stdout).map(normalizeRelPath).filter(isString));
     const candidates = unique([
       ...splitNul(changed.stdout).map(normalizeRelPath).filter(isString),
-      ...(!this.sourceGitDir ? await this.untrackedExistingPaths(paths, new Set()) : await this.missingFromShadowIndex(sourceTrackedSet)),
+      ...(!this.sourceGitDir ? await this.untrackedExistingPaths(paths, new Set()) : await this.missingFromShadowIndex(sourceTrackedSet, options.env)),
     ]);
     if (candidates.length === 0) return;
 
     const sourceUntracked = candidates.filter((file) => !sourceTrackedSet.has(file));
     const sourceUntrackedSet = new Set(sourceUntracked);
     const ignored = await this.checkIgnored(sourceUntracked);
-    if (ignored.size > 0) await this.drop([...ignored]);
+    if (ignored.size > 0) await this.drop([...ignored], options.env);
 
     const large = new Set<string>();
     await Promise.all(
@@ -1181,12 +1209,13 @@ export class ShadowGit {
       }),
     );
 
-    if (large.size > 0) await this.syncExclude([...large]);
+    if (!options.preview && large.size > 0) await this.syncExclude([...large]);
     const stage = candidates.filter((file) => !sourceUntrackedSet.has(file) || (!ignored.has(file) && !large.has(file)));
     if (stage.length === 0) return;
 
     const result = await this.git(this.shadowArgs(["add", "--all", "--sparse", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"]), {
       stdin: feed(stage),
+      env: options.env,
     });
     if (result.code !== 0) throw new Error(result.stderr || result.stdout || "git add failed");
   }
@@ -1246,8 +1275,8 @@ export class ShadowGit {
    * here instead. Deleted paths and directories are skipped: git add rejects a pathspec that does
    * not resolve to a file, while symlinks are added as links.
    */
-  private async missingFromShadowIndex(sourceTracked: Set<string>): Promise<string[]> {
-    const listed = await this.git(this.shadowArgs(["ls-files", "-z"]));
+  private async missingFromShadowIndex(sourceTracked: Set<string>, env?: Record<string, string>): Promise<string[]> {
+    const listed = await this.git(this.shadowArgs(["ls-files", "-z"]), { env });
     if (listed.code !== 0) throw new Error(listed.stderr || listed.stdout || "failed to list shadow index files");
     const known = new Set(splitNul(listed.stdout).map(normalizeRelPath).filter(isString));
     const missing = await Promise.all(
@@ -1276,10 +1305,11 @@ export class ShadowGit {
     return new Set(splitNul(result.stdout).map(normalizeRelPath).filter(isString));
   }
 
-  private async drop(files: string[]): Promise<void> {
+  private async drop(files: string[], env?: Record<string, string>): Promise<void> {
     if (!files.length) return;
     await this.git(this.shadowArgs(["rm", "--cached", "-f", "--ignore-unmatch", "--pathspec-from-file=-", "--pathspec-file-nul"]), {
       stdin: feed(files),
+      env,
       allowFailure: true,
     });
   }
