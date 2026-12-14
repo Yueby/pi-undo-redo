@@ -436,7 +436,6 @@ export default function undoRedo(pi: ExtensionAPI) {
           }))
         ) {
           redoStack.push(item);
-          pi.appendEntry(REDO_EXT, redoStack);
           return;
         }
         await snap.revertFiles(item.checkpoint.afterSnapshot, item.checkpoint.files);
@@ -460,7 +459,6 @@ export default function undoRedo(pi: ExtensionAPI) {
           }))
         ) {
           redoStack.push(item);
-          pi.appendEntry(REDO_EXT, redoStack);
           return;
         }
         await snap.restoreSnapshot(item.snapshot, pathLimit);
@@ -475,7 +473,6 @@ export default function undoRedo(pi: ExtensionAPI) {
         }
         if (result.cancelled) {
           redoStack.push(item);
-          pi.appendEntry(REDO_EXT, redoStack);
           return;
         }
       }
