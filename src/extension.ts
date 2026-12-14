@@ -973,7 +973,7 @@ export class ShadowGit {
       if (additions + deletions > maxLines) {
         return { files: entries, patch: "", additions, deletions, skipped: true };
       }
-      const contextLines = Math.max(0, Math.min(64, positiveInt(limits.contextLines, DEFAULT_DIFF_CONTEXT_LINES)));
+      const contextLines = Math.min(64, nonNegativeInt(limits.contextLines, DEFAULT_DIFF_CONTEXT_LINES));
       const patch = await this.git(
         this.shadowArgs([
           ...scope,
@@ -1427,7 +1427,7 @@ async function execFile(
   });
 }
 
-async function loadSettings(cwd: string): Promise<Settings> {
+export async function loadSettings(cwd: string): Promise<Settings> {
   const globalSettings = await readJson(path.join(getAgentDir(), "settings.json"));
   const projectSettings = await readJson(path.join(cwd, ".pi", "settings.json"));
   const raw = { ...(globalSettings.opencodeUndo ?? {}), ...(globalSettings.undoRedo ?? {}), ...(projectSettings.opencodeUndo ?? {}), ...(projectSettings.undoRedo ?? {}) } as Record<string, unknown>;
@@ -1437,7 +1437,7 @@ async function loadSettings(cwd: string): Promise<Settings> {
     largeFileLimitBytes: positiveInt(raw.largeFileLimitBytes, DEFAULT_LARGE_FILE_LIMIT),
     gitTimeoutMs: positiveInt(raw.gitTimeoutMs, DEFAULT_GIT_TIMEOUT),
     diffConfirm: raw.diffConfirm !== false,
-    diffConfirmContextLines: positiveInt(raw.diffConfirmContextLines, DEFAULT_DIFF_CONTEXT_LINES),
+    diffConfirmContextLines: nonNegativeInt(raw.diffConfirmContextLines, DEFAULT_DIFF_CONTEXT_LINES),
     diffConfirmMaxLines: positiveInt(raw.diffConfirmMaxLines, DEFAULT_DIFF_MAX_LINES),
   };
 }
@@ -1462,6 +1462,11 @@ function expandHome(value: string) {
 
 function positiveInt(value: unknown, fallback: number) {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+/** Context lines accept 0: a hunk with no surrounding lines is a legitimate preview choice. */
+function nonNegativeInt(value: unknown, fallback: number) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : fallback;
 }
 
 function feed(values: string[]) {

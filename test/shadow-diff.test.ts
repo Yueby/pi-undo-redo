@@ -59,6 +59,18 @@ describe("diffAgainstSnapshot in a git workspace", () => {
     assert.equal(diff.deletions, 1);
   });
 
+  it("honours zero context lines", async () => {
+    const { root, shadow } = await gitWorkspace();
+    await writeFile(join(root, "a.txt"), "one\n");
+    const before = await shadow.track();
+    await writeFile(join(root, "a.txt"), "one\ntwo\n");
+
+    const diff = await shadow.diffAgainstSnapshot(before, undefined, { contextLines: 0 });
+
+    assert.match(diff.patch, /^-two$/m);
+    assert.doesNotMatch(diff.patch, /^ one$/m, "0 context lines must not include the neighbouring line");
+  });
+
   it("reports a file created after the snapshot as one the restore deletes", async () => {
     const { root, shadow } = await gitWorkspace();
     await writeFile(join(root, "a.txt"), "one\n");
