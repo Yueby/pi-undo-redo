@@ -39,6 +39,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/self-test.mjs",
+    "test:unit": "node --test test/*.test.ts",
     "release": "node scripts/publish.mjs"
   },
   "devDependencies": {

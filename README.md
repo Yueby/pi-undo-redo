@@ -17,6 +17,7 @@ Checkpoints and redo history track user-prompt runs. An extension-triggered cust
 - `/undo` - undo the latest checkpointed user message and restore changed files
 - `/redo` - restore the last undone conversation/file state
 - `/undo-cleanup` - conservatively prune old protected snapshot refs while keeping snapshots referenced by the current session state
+Before `/undo` and `/redo` write anything, they show the reverse diff of what the restore would do and ask for confirmation. See [Diff confirmation](#diff-confirmation).
 
 ## Configuration
 
@@ -28,7 +29,10 @@ Configure in `~/.pi/agent/settings.json` or `.pi/settings.json`:
     "storageDir": "E:/pi-undo-redo",
     "largeFileLimitBytes": 2097152,
     "gitTimeoutMs": 30000,
-    "enabled": true
+    "enabled": true,
+    "diffConfirm": true,
+    "diffConfirmContextLines": 3,
+    "diffConfirmMaxLines": 1200
   }
 }
 ```
@@ -39,6 +43,25 @@ Defaults:
 - `largeFileLimitBytes`: `2097152` (2 MiB). In non-git mode a path above this limit is excluded from the turn's checkpoint with a warning instead of being silently advertised as undo-restorable.
 - `gitTimeoutMs`: `30000`
 - `enabled`: `true`
+- `diffConfirm`: `true`. Setting to false disables the interactive confirm UI popup before reverting
+- `diffConfirmContextLines`: `3` (clamped to 0-64) - context lines around each hunk in the preview patch.
+- `diffConfirmMaxLines`: `1200` - above this many changed lines the patch is omitted and the dialog degrades to the file list plus a plain confirm.
+
+## Diff confirmation
+
+`/undo` and `/redo` build a reverse diff before they touch the workspace and open it in a scrollable overlay. `-` lines are what is on disk right now, `+` lines are what the restore is about to write, so the preview reads as the change being applied rather than the change being removed.
+
+- Header: action, file count, total `+`/`-`, the direction (`/undo` restores files to their `before` state, `/redo` to `after`), and the first line of the target prompt.
+- Body: a `create`/`delete`/`modify`/`binary` row per file with line counts, then the unified patch.
+- Footer: `enter`/`y` applies, `esc`/`n`/`q`/`ctrl+c` cancels, arrows or `j`/`k` scroll one line, `space`/`b` page, `g`/`G` jump to the ends. The scroll range is rendered in the bottom border.
+
+Notes:
+
+- An empty diff (the workspace already matches the target snapshot) skips it
+- In non-git mode the preview is scoped to the checkpoint's explicit paths, which is exactly what a restore would touch. Paths outside that scope are neither previewed nor restored.
+- Above `diffConfirmMaxLines` changed lines the patch is dropped and the overlay degrades to a plain confirm listing the affected files. Binary files keep their row in the preview with a `binary` status and no line counts.
+- If the diff cannot be built, or the host has no interactive UI, the restore continues with a one-line warning instead
+- `/tree` navigation does not prompt
 
 ## Hybrid behavior
 
